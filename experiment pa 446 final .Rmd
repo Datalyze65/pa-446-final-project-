@@ -1,0 +1,333 @@
+---
+title: "experiment pa 446 final project"
+author: "Ismael Tapia"
+date: "2025-12-04"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## 
+
+```{r}
+
+
+# all th elibraries needed to run the code 
+library(tidycensus)
+library(tidyverse)
+library(tidymodels)
+library(jsonlite)
+library(viridis)
+library(rpart)
+library(rpart.plot)
+library(stringr)
+
+# already have the key for the us census
+readRenviron("~/.Renviron")
+
+# ACS FIVE YEAR  DATA 
+acs_variables <- c(
+  median_income       = "B19013_001",
+  total_population    = "B01003_001",
+  poverty_total       = "B17001_001",
+  poverty_below       = "B17001_002",
+  white_population    = "B02008_001",
+  black_population    = "B02009_001",
+  asian_population    = "B02011_001",
+  hispanic_population = "B03003_003"
+)
+
+acs_zip_codes_5_year_data <- get_acs(
+  geography = "zcta",
+  variables = acs_variables,
+  year      = 2023,
+  survey    = "acs5",
+  output    = "wide"
+)
+
+cleaned_acs_dataset <- acs_zip_codes_5_year_data %>%
+  transmute(
+    ZIP              = GEOID,
+    median_income    = median_incomeE,
+    total_population = total_populationE,
+    poverty_rate     = poverty_belowE / poverty_totalE,
+    white_share      = white_populationE / total_populationE,
+    black_share      = black_populationE / total_populationE,
+    asian_share      = asian_populationE / total_populationE,
+    hispanic_share   = hispanic_populationE / total_populationE
+  )
+
+
+cdc_url <- "https://data.cdc.gov/resource/qnzd-25i4.json?$limit=500000"
+
+tabulation_area_raw <- fromJSON(cdc_url) %>%
+  as.data.frame()
+
+long_location2022 <- tabulation_area_raw %>%
+  mutate(
+    ZIP  = sprintf("%05d", as.integer(locationname)),
+    year = as.integer(year)
+  ) %>%
+  filter(
+    year == 2022,
+    data_value_type == "Crude prevalence"
+  )
+
+obesity_zip <- tabulation_area_raw %>%
+  mutate(
+    ZIP  = sprintf("%05d", as.integer(locationname)),
+    year = as.integer(year)
+  ) %>%
+  filter(
+    data_value_type %in% c("Crude prevalence", "Age-adjusted prevalence"),
+    str_detect(measure, regex("Obesity", ignore_case = TRUE))
+  ) %>%
+  group_by(ZIP) %>%
+  filter(year == max(year, na.rm = TRUE)) %>%
+  ungroup() %>%
+  transmute(
+    ZIP,
+    pct_obesity = as.numeric(data_value)
+  ) %>%
+  distinct()
+
+
+public_health_fulldataset <- long_location2022 %>%
+  select(ZIP) %>% distinct() %>%
+  left_join(cleaned_acs_dataset, by = "ZIP") %>%
+  left_join(obesity_zip,         by = "ZIP")
+
+healthcare_analysis <- public_health_fulldataset %>%
+  select(
+    ZIP,
+    median_income,
+    poverty_rate,
+    white_share,
+    black_share,
+    asian_share,
+    hispanic_share,
+    pct_obesity
+  ) %>%
+  drop_na() %>%
+  mutate(
+    high_obesity_flag = if_else(
+      pct_obesity >= median(pct_obesity, na.rm = TRUE),
+      "high", "lower"
+    )
+  )
+
+glimpse(healthcare_analysis)
+
+```
+
+```{r}
+
+
+
+library(ggplot2)
+library(viridis)
+
+ggplot(
+  healthcare_analysis,
+  aes(
+    x = median_income,
+    y = pct_obesity,
+    color = poverty_rate
+  )
+) +
+  geom_point(alpha = 0.6, size = 1.5) +
+  scale_color_viridis_c(option = "plasma") +
+  geom_smooth(method = "lm", se = FALSE, color = "white", linewidth = 1) +
+  labs(
+    x = "Median household income ($)",
+    y = "Adult obesity prevalence (%)",
+    color = "Poverty rate",
+    title = "Income, Poverty, and Obesity Across ZIP Codes"
+  ) +
+  theme_minimal(base_size = 12)
+
+
+
+```
+
+```{r}
+
+
+
+race_groups <- healthcare_analysis %>%
+  mutate(
+    white_q    = ntile(white_share,    5),
+    black_q    = ntile(black_share,    5),
+    asian_q    = ntile(asian_share,    5),
+    hispanic_q = ntile(hispanic_share, 5)
+  ) %>%
+  summarise(
+    White    = mean(pct_obesity[white_q == 5],    na.rm = TRUE),
+    Black    = mean(pct_obesity[black_q == 5],    na.rm = TRUE),
+    Asian    = mean(pct_obesity[asian_q == 5],    na.rm = TRUE),
+    Hispanic = mean(pct_obesity[hispanic_q == 5], na.rm = TRUE)
+  ) %>%
+  pivot_longer(
+    cols      = everything(),
+    names_to  = "Group",
+    values_to = "Mean_Obesity"
+  )
+
+ggplot(
+  race_groups,
+  aes(x = Group, y = Mean_Obesity, fill = Group)
+) +
+  geom_col() +
+  labs(
+    title = "Obesity in ZIP Codes with Highest Racial/Ethnic Concentration",
+    x     = "Racial/Ethnic Group",
+    y     = "Average adult obesity prevalence (%)"
+  ) +
+  theme_minimal(base_size = 12)
+
+
+```
+
+```{r}
+
+
+
+socio_df <- healthcare_analysis %>%
+  mutate(
+    income_q  = ntile(median_income, 5),
+    poverty_q = ntile(poverty_rate,   5)
+  ) %>%
+  group_by(income_q, poverty_q) %>%
+  summarise(
+    mean_obesity = mean(pct_obesity, na.rm = TRUE),
+    .groups      = "drop"
+  )
+
+ggplot(
+  socio_df,
+  aes(
+    x    = income_q,
+    y    = poverty_q,
+    fill = mean_obesity
+  )
+) +
+  geom_tile(color = "white") +
+  scale_fill_viridis_c(option = "inferno") +
+  labs(
+    title = "Obesity Across Income and Poverty Quintiles",
+    x     = "Income quintile (1 = lowest income, 5 = highest)",
+    y     = "Poverty quintile (1 = lowest poverty, 5 = highest)",
+    fill  = "Mean obesity (%)"
+  ) +
+  theme_minimal(base_size = 12)
+
+```
+
+```{r}
+
+
+
+library(tidymodels)
+library(rpart)
+library(rpart.plot)
+
+set.seed(123)
+
+obesity_split <- initial_split(
+  healthcare_analysis,
+  prop   = 0.8,
+  strata = high_obesity_flag
+)
+
+obesity_train <- training(obesity_split)
+obesity_test  <- testing(obesity_split)
+
+tree_spec <- decision_tree(
+  tree_depth      = 5,
+  cost_complexity = 0.001
+) %>%
+  set_engine("rpart") %>%
+  set_mode("classification")
+
+tree_wf <- workflow() %>%
+  add_model(tree_spec) %>%
+  add_formula(
+    as.factor(high_obesity_flag) ~
+      median_income + poverty_rate +
+      white_share + black_share + asian_share + hispanic_share
+  )
+
+tree_fit <- tree_wf %>%
+  fit(data = obesity_train)
+
+simple_tree <- tree_fit %>%
+  extract_fit_parsnip() %>%
+  purrr::pluck("fit")
+
+```
+
+```{r}
+
+rpart.plot(
+  simple_tree,
+  type          = 3,
+  extra         = 104,
+  fallen.leaves = TRUE,
+  roundint      = FALSE,
+  main          = "Decision Tree: Higher vs Lower Obesity ZIP Codes"
+)
+
+```
+
+```{r}
+
+
+
+tree_preds <- predict(tree_fit, obesity_test, type = "prob") %>%
+  bind_cols(predict(tree_fit, obesity_test)) %>%
+  bind_cols(obesity_test %>% select(high_obesity_flag)) %>%
+  mutate(
+    high_obesity_flag = factor(high_obesity_flag,
+                               levels = c("lower", "high")),
+    .pred_class       = factor(.pred_class,
+                               levels = c("lower", "high"))
+  )
+
+
+yardstick::conf_mat(
+  tree_preds,
+  truth    = high_obesity_flag,
+  estimate = .pred_class
+)
+
+
+yardstick::metrics(
+  tree_preds,
+  truth    = high_obesity_flag,
+  estimate = .pred_class
+)
+
+
+```
+
+Step 3 & Step 7: Data Quality, Ethics, and Fairness Reflection
+
+Some biases and limitations in the dataset at hand would be that the ZIP codes used in the dataset are based on mail delivery routes. Multiple people who list an address for mail do not actually live there full-time. For example, my sister moved in with her fiancé and still visits us every week, which prompted her not to update her address. A second issue with this would be that ZIP codes used by the Census are approximations and not 100 percent accurate. This affects the outcomes in quality because these can artificially over-exaggerate or severely underestimate populations or obesity outcomes.
+
+There is also a concept I learned in Public Health 120 where ecological fallacy comes into play. We are analyzing relationships at the ZIP code level and not at the individual level. This essentially demonstrates area-level trends and not individual variability. There are also no social determinants in the dataset that capture important confounders such as access to healthy food options, healthcare facilities, transportation, or environmental conditions like air quality. My dataset only included variables such as income, racial makeup, poverty, and a handful of health indicators such as obesity.
+
+There also seems to be a temporal mismatch between datasets. The ACS 5-year estimates represent 2019–2023 averages and are not strictly from the present year. When the government collected the data, certain groups likely felt under-represented because of issues such as language barriers, culture, not responding to surveys, mistrust in government institutions, or concerns about data privacy and cyber theft. Many undocumented immigrants are scared to participate in government surveys, and many of these communities are marginalized or live in poor rural or urban areas.
+
+How I would responsibly present these findings to policymakers would be to avoid treating ZIP codes as if they perfectly represent individual-level diagnoses. Everyone is very different individually with different needs. I would make sure to highlight uncertainty as well as margins of error, especially because smaller population areas rely on survey samples and are more prone to sampling error. Moreover, I would communicate where investments might help reduce obesity and related chronic disease risk: improving access to healthy food, increasing community health clinics or mental health clinics, and expanding preventive screening programs.
+
+Moving forward, I would not push the blame on individuals but rather focus on structural issues and lack of resources in vulnerable communities. Many of these communities do not have enough clinics or healthy food options nearby, and these gaps can contribute to higher rates of obesity and chronic diseases like diabetes. I would also recommend that policymakers give analysts access to other forms of data such as grocery store density, transit data, crime data, and hospital access.
+
+An important factor in this analysis is that visual patterns in the graphs can look very clean, with clusters that appear to show very low prevalence or very strong associations. This can be misleading when some ZIP codes have missing data, which show up as blank spots and could be misinterpreted as 'no problem here.' This is a serious issue that has to be addressed carefully, and we should not assume that everything in the graph fully represents 100 percent of that community.
+REFLECTION 2-3 PAGES LIMIT 
+To begin with, in the income versus obesity scatterplot, the zip codes with the higher median incomes are trending to have lower rates of obesity at hand. The downward line is letting us know that neighborhoods that have more money and resources, have a much greater access to healthcare settings such as clinics and hospitals. This is not only tied to healthcare but parks, grocery stores, etc. In the poverty versus obesity scatterplot, the visualization is suggesting that high poverty rates across neighborhoods in the United States, are closely and strongly associated in the higher obesity prevalence the graph is displaying. This visualization also depicts that nutrition and forms of physical activity become less important with communities that have not received investment from both the public sector and the private sector at hand. We can see how many mcdonalds meals are cheap to buy and are often cheaper than buying food from the grocery store which can be a factor into obesity. Nevertheless, physical activity becomes less important if these parks are all far away from disenfranchised communities. Equally so, in the race and ethnicity obesity bar charts, we can see how zip codes that have bigger and larger percentages of black and hispanics folks demonstrate a high obesity risk compared to other racial groups across the United States. These consequences can also be a reflection on past and current policies based on, redlining legacies, food deserts, exposure of unhealthy foods, disinvestment. These are all examples of structural racism within the country and needs to be reformed politically and civically. Moving forward, the purpose of the decision tree would be to predict high versus lower obesity in zip codes across the country using CDC census  API data. The model showed that the median income of households was the strongest and primary split. The poverty rate appeared as a top predictor in the decision branch and the racial shares that were factored into lower branches across the decision tree. Furthermore, this graphic demonstrates that economic inequality as well as demographic composition or segregation, are the two biggest factors when it comes to disparities in obesity. We can see that this is structurally built. I believe policy leaders can invest and give incentives to private sector grocery chains such as Walmart or Whole Foods to move to neighborhoods across the country that have food deserts. I would also suggest policy  leaders to build more bike lanes and maintain these lanes in lower income neighborhoods  while also creating and maintaining public parks where people can go out for a jog or offer  community exercise involvement fairs such as in regards to yoga, zumba etc. I emphasize the importance of community nutrition programs in schools and clinics. A very important factor in lowering obesity rates would be to ban unhealthy choice in snap benefits. This would encourage people of color and people of lower socioeconomic backgrounds to pick healthier eating options such as salads or fruits and vegetables. In addition, it is important to direct resources to communities of color and communities that have larger folks with a lower median household income. Using data such as the once produced above can be used to locate and allocate resources where they are needed the most and stop this structural racism. When it comes to equity, fairness and limitations we can see that zip codes are very broad and ambiguous, race can lead to hurtful narratives. Consequently, there are no policy variables which means there are no root causes and causations do not equal correlation-  Income levels do not cause obesity directly. Some improvements we can use would be to have future census tract data sets, as well as pairing them with environment variables. Adding more detailed level  data such as access to parks, transportations, grocery access, number of hospitals and clinics, schools, childcare centers, etc. I also could have used methods that were mixed such as timer series analysis. To conclude this section, we need to stop blaming people and groups. We need to look at system barriers and injustices produced by the current system in place set by our policy makers and not focus on personal failures. 
+
+
+
+
